@@ -38,6 +38,13 @@ NUMBER_KEYS = set(range(0x30, 0x3A))
 CAPS_LOCK_TRIGGER_COUNT = 3
 CAPS_LOCK_TRIGGER_WINDOW = 2.0
 
+GA_ROOT = 2
+HWND_TOPMOST = -1
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_SHOWWINDOW = 0x0040
+UNLOCK_FOCUS_WATCHDOG_MS = 180
+
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -111,6 +118,9 @@ class InputLocker:
         self.caps_lock_press_times = []
         self.unlock_mode = False
         self._unlock_mode_changed = False
+        self.unlock_input_buffer = ""
+        self._unlock_input_changed = False
+        self._unlock_enter_pressed = False
 
         self._original_screensaver_active = None
         self._original_screensaver_timeout = None
@@ -191,8 +201,9 @@ class InputLocker:
         if nCode >= 0 and self.lock_active:
             try:
                 vk_code = lParam.contents.vkCode
+                is_keydown = wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN
 
-                if vk_code == VK_CAPITAL and (wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN):
+                if vk_code == VK_CAPITAL and is_keydown:
                     now = time.time()
                     self.caps_lock_press_times.append(now)
                     self.caps_lock_press_times = [
@@ -202,16 +213,30 @@ class InputLocker:
                     if len(self.caps_lock_press_times) >= CAPS_LOCK_TRIGGER_COUNT:
                         self.caps_lock_press_times.clear()
                         self.unlock_mode = not self.unlock_mode
+                        self.unlock_input_buffer = ""
+                        self._unlock_input_changed = True
                         self._unlock_mode_changed = True
                     return 1
 
                 if self.unlock_mode:
-                    allowed = LETTER_KEYS | NUMBER_KEYS | {VK_BACK, VK_RETURN, VK_SHIFT}
-                    if vk_code in allowed:
-                        return user32.CallNextHookEx(
-                            self.kb_hook_handle, nCode, wParam,
-                            ctypes.cast(lParam, ctypes.POINTER(ctypes.c_void_p))
-                        )
+                    # 密码输入不转发给"当前系统焦点窗口"——那个焦点随时可能被系统级弹窗
+                    # （比如防火墙提示）抢走，转发过去的字符会打进弹窗而不是密码框。
+                    # 低级钩子天生比任何窗口先看到按键，所以直接在这里攒字符，密码框只做展示。
+                    if is_keydown:
+                        if vk_code == VK_BACK:
+                            self.unlock_input_buffer = self.unlock_input_buffer[:-1]
+                            self._unlock_input_changed = True
+                        elif vk_code == VK_RETURN:
+                            self._unlock_enter_pressed = True
+                        elif vk_code in LETTER_KEYS:
+                            shift_down = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                            caps_on = bool(user32.GetKeyState(VK_CAPITAL) & 0x0001)
+                            ch = chr(vk_code) if (shift_down != caps_on) else chr(vk_code).lower()
+                            self.unlock_input_buffer += ch
+                            self._unlock_input_changed = True
+                        elif vk_code in NUMBER_KEYS:
+                            self.unlock_input_buffer += chr(vk_code)
+                            self._unlock_input_changed = True
                     return 1
 
                 return 1
@@ -271,6 +296,9 @@ class InputLocker:
             self.lock_active = True
             self.unlock_mode = False
             self._unlock_mode_changed = False
+            self.unlock_input_buffer = ""
+            self._unlock_input_changed = False
+            self._unlock_enter_pressed = False
             self.caps_lock_press_times.clear()
 
             self._enable_screen_always_on()
@@ -296,6 +324,9 @@ class InputLocker:
             self.lock_active = False
             self.unlock_mode = False
             self._unlock_mode_changed = False
+            self.unlock_input_buffer = ""
+            self._unlock_input_changed = False
+            self._unlock_enter_pressed = False
             time.sleep(0.2)
 
             self.remove_keyboard_hook()
@@ -310,11 +341,14 @@ class InputLocker:
 
     def cancel_unlock_mode(self):
         self.unlock_mode = False
+        self.unlock_input_buffer = ""
+        self._unlock_input_changed = True
         self._unlock_mode_changed = True
 
     def emergency_restore(self):
         self.lock_active = False
         self.unlock_mode = False
+        self.unlock_input_buffer = ""
         try:
             self.remove_keyboard_hook()
         except:
@@ -357,6 +391,7 @@ class LockApp:
     def __init__(self, locker):
         self.locker = locker
         self._last_unlock_mode = False
+        self._focus_watchdog_active = False
 
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("dark-blue")
@@ -575,26 +610,69 @@ class LockApp:
                 if new_mode != self._last_unlock_mode:
                     self._last_unlock_mode = new_mode
                     self._update_unlock_ui(new_mode)
+
+            if self.locker.unlock_mode:
+                if self.locker._unlock_input_changed:
+                    self.locker._unlock_input_changed = False
+                    self._sync_password_display()
+                if self.locker._unlock_enter_pressed:
+                    self.locker._unlock_enter_pressed = False
+                    self.unlock()
         except Exception:
             pass
-        self.root.after(100, self._poll_state)
+        # 解锁模式下输入反馈要跟手，缩短轮询间隔；未解锁时用原来的 100ms 省资源。
+        interval = 30 if self.locker.unlock_mode else 100
+        self.root.after(interval, self._poll_state)
+
+    def _sync_password_display(self):
+        self.password_entry.delete(0, 'end')
+        self.password_entry.insert(0, self.locker.unlock_input_buffer)
 
     def _update_unlock_ui(self, unlock_mode):
         if unlock_mode:
-            self.root.after(50, self._restore_and_focus)
+            self._start_focus_watchdog()
             self.unlock_frame.pack(after=self.msg_label, pady=8)
             self.password_entry.delete(0, 'end')
             self.msg_label.configure(text="解锁模式已开启 — 请输入密码", text_color=self.GREEN)
         else:
+            self._stop_focus_watchdog()
             self.unlock_frame.pack_forget()
             if self.locker.lock_active:
                 self.msg_label.configure(text="已锁定 — 连按3次 CapsLock 解锁", text_color=self.GREEN)
 
+    def _start_focus_watchdog(self):
+        if self._focus_watchdog_active:
+            return
+        self._focus_watchdog_active = True
+        self.root.after(50, self._focus_watchdog_tick)
+
+    def _stop_focus_watchdog(self):
+        self._focus_watchdog_active = False
+
+    def _focus_watchdog_tick(self):
+        if not self._focus_watchdog_active:
+            return
+        if not (self.locker.lock_active and self.locker.unlock_mode):
+            self._focus_watchdog_active = False
+            return
+        self._restore_and_focus()
+        self.root.after(UNLOCK_FOCUS_WATCHDOG_MS, self._focus_watchdog_tick)
+
     def _restore_and_focus(self):
-        self.root.attributes('-topmost', True)
         self.root.state('normal')
+        self.root.attributes('-topmost', True)
         self.root.lift()
         self.root.focus_force()
+        # 弹窗可能在解锁触发前后抢到系统前台焦点，focus_force 受 Windows 前台锁定限制不一定生效，
+        # 所以额外用 SwitchToThisWindow/SetForegroundWindow 强抢一次，watchdog 会持续重试直到解锁结束。
+        try:
+            hwnd = user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
+            if hwnd:
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SwitchToThisWindow(hwnd, True)
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
         try:
             self.password_entry._entry.focus_set()
         except Exception:
