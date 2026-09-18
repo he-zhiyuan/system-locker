@@ -703,6 +703,7 @@ class LockApp:
                 self.unlock_frame.pack_forget()
                 self._last_unlock_mode = False
                 self.msg_label.configure(text="已成功解锁", text_color=self.GREEN)
+                self.root.after(200, lambda: self.root.iconify())
             else:
                 self.msg_label.configure(text="解锁失败，请重试", text_color=self.RED)
         else:
